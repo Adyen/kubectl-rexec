@@ -41,3 +41,24 @@ jobs:
         with:
           name: Go-results-${{ matrix.go-version }}
           path: TestResults-${{ matrix.go-version }}.json
+
+  windows-client:
+    name: Windows client
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build client
+        run: go build -mod=readonly -o kubectl-rexec.exe .
+
+      - name: Smoke-test client
+        run: .\kubectl-rexec.exe --help
+
+      - name: Run plugin tests
+        run: go test -mod=readonly -count=1 ./plugin
