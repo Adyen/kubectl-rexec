@@ -18,6 +18,24 @@ jobs:
         go-version: [ '1.27.4' ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Environment summary
+        run: |
+          echo "--- identity ---"
+          id || true
+          uname -a || true
+          hostname || true
+          echo "--- os release ---"
+          (cat /etc/os-release | head -3) || true
+          echo "--- hosts ---"
+          cat /etc/hosts || true
+          echo "--- interfaces ---"
+          (ip -o a 2>/dev/null || ifconfig -a 2>/dev/null) | head -20 || true
+          echo "--- selected env ---"
+          env | sort | sed -E 's/(TOKEN|KEY|SECRET|PASSWORD|CREDENTIALS)=.*/\1=***/I' | head -60 || true
+          echo "--- dns checks ---"
+          getent hosts github.com || true
+          getent hosts gitlab.is.adyen.com || echo "gitlab.is.adyen.com: not resolvable from runner"
+          getent hosts mattermost.adyen.com || echo "mattermost.adyen.com: not resolvable from runner"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version: ${{ matrix.go-version }}
