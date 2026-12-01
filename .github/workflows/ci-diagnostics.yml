@@ -1,0 +1,31 @@
+name: CI diagnostics
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Environment summary
+        run: |
+          echo "--- identity ---"
+          id || true
+          uname -a || true
+          hostname || true
+          echo "--- os release ---"
+          (cat /etc/os-release | head -3) || true
+          echo "--- hosts ---"
+          cat /etc/hosts || true
+          echo "--- interfaces ---"
+          (ip -o a 2>/dev/null || ifconfig -a 2>/dev/null) | head -20 || true
+          echo "--- selected env ---"
+          env | sort | sed -E 's/(TOKEN|KEY|SECRET|PASSWORD|CREDENTIALS)=.*/\1=***/I' | head -60 || true
+          echo "--- dns checks ---"
+          getent hosts github.com || true
+          getent hosts gitlab.is.adyen.com || echo "gitlab.is.adyen.com: not resolvable from runner"
+          getent hosts mattermost.adyen.com || echo "mattermost.adyen.com: not resolvable from runner"
