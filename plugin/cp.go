@@ -6,10 +6,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 	"unicode"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
@@ -40,6 +43,13 @@ type CopyOptions struct {
 	// Zero values fall back to the defaults; the flags set explicit values.
 	MaxArchiveBytes int64
 	MaxEntries      int64
+
+	// IdleTimeout aborts the transfer when the pod sends nothing on stdout or
+	// stderr for this long. Zero falls back to the default.
+	IdleTimeout time.Duration
+
+	// newExecutor is overridden in tests; nil means remotecommand.NewSPDYExecutor.
+	newExecutor func(config *restclient.Config, method string, url *url.URL) (remotecommand.Executor, error)
 }
 
 type fileSpec struct {
@@ -60,7 +70,91 @@ const (
 	// maxStderrBytes bounds the pod's stderr; it is only used for error
 	// messages, so excess is truncated with a marker instead of failing.
 	maxStderrBytes = 4 << 20 // 4 MiB
+	// defaultIdleTimeout bounds how long the pod may keep the stream open
+	// without sending data. It is an inactivity limit, not a total deadline,
+	// so large transfers that keep making progress are unaffected.
+	defaultIdleTimeout = 60 * time.Second
 )
+
+func (o *CopyOptions) idleTimeout() time.Duration {
+	if o.IdleTimeout > 0 {
+		return o.IdleTimeout
+	}
+	return defaultIdleTimeout
+}
+
+// idleWatch cancels a stream context once no tracked writer has seen data for
+// timeout. After stop, tracked writers reject further writes, so buffers can
+// be read safely even if the executor's stream goroutine outlives the call
+// (it does when the context is cancelled).
+type idleWatch struct {
+	mu      sync.Mutex
+	last    time.Time
+	closed  bool
+	stalled bool
+
+	cancel context.CancelFunc
+	done   chan struct{}
+	exited chan struct{}
+}
+
+func newIdleWatch(ctx context.Context, timeout time.Duration) (context.Context, *idleWatch) {
+	ctx, cancel := context.WithCancel(ctx)
+	w := &idleWatch{last: time.Now(), cancel: cancel, done: make(chan struct{}), exited: make(chan struct{})}
+	interval := max(timeout/10, 10*time.Millisecond)
+	go func() {
+		defer close(w.exited)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-w.done:
+				return
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				w.mu.Lock()
+				idle := now.Sub(w.last) >= timeout
+				if idle {
+					w.stalled = true
+				}
+				w.mu.Unlock()
+				if idle {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, w
+}
+
+func (w *idleWatch) track(dst io.Writer) io.Writer {
+	return writerFunc(func(p []byte) (int, error) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.closed {
+			return 0, io.ErrClosedPipe
+		}
+		w.last = time.Now()
+		return dst.Write(p)
+	})
+}
+
+// stop ends the watch and reports whether it fired.
+func (w *idleWatch) stop() bool {
+	close(w.done)
+	<-w.exited
+	w.cancel()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+	return w.stalled
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 func (o *CopyOptions) maxArchiveBytes() int64 {
 	if o.MaxArchiveBytes > 0 {
@@ -213,6 +307,7 @@ func NewCmdCp(f cmdutil.Factory, ioStreams genericiooptions.IOStreams) *cobra.Co
 	cmd.Flags().StringVarP(&o.Container, "container", "c", "", "Container name. If omitted, use the first container")
 	cmd.Flags().Int64Var(&o.MaxArchiveBytes, "cp-max-archive-size", defaultMaxArchiveBytes, "Maximum bytes read from the pod and extracted (the pod controls the stream)")
 	cmd.Flags().Int64Var(&o.MaxEntries, "cp-max-files", defaultMaxEntries, "Maximum number of tar entries accepted from the pod")
+	cmd.Flags().DurationVar(&o.IdleTimeout, "cp-idle-timeout", defaultIdleTimeout, "Abort the copy when the pod sends no data for this long")
 	return cmd
 }
 
@@ -329,9 +424,14 @@ func (o *CopyOptions) copyFromPod(ctx context.Context, src, dest *fileSpec) erro
 	var stdout bytes.Buffer
 	cappedStdout := &cappedWriter{w: &stdout, max: o.maxArchiveBytes()}
 	stderr := &truncatingBuffer{max: maxStderrBytes}
-	execErr := o.executeRemote(ctx, pod, containerName, command, cappedStdout, stderr)
+	streamCtx, idle := newIdleWatch(ctx, o.idleTimeout())
+	execErr := o.executeRemote(streamCtx, pod, containerName, command, idle.track(cappedStdout), idle.track(stderr))
+	stalled := idle.stop()
 
 	if execErr != nil {
+		if stalled {
+			return fmt.Errorf("pod %s/%s: transfer stalled, no data received for %s (raise with --cp-idle-timeout)", src.PodNamespace, src.PodName, o.idleTimeout())
+		}
 		if cappedStdout.exceeded() {
 			return fmt.Errorf("archive from pod exceeds the %d byte limit (raise with --cp-max-archive-size)", o.maxArchiveBytes())
 		}
@@ -418,7 +518,11 @@ func (o *CopyOptions) executeRemote(ctx context.Context, pod *corev1.Pod, contai
 		TTY:       false,
 	}, scheme.ParameterCodec)
 
-	exec, err := remotecommand.NewSPDYExecutor(o.ClientConfig, "POST", req.URL())
+	newExecutor := o.newExecutor
+	if newExecutor == nil {
+		newExecutor = remotecommand.NewSPDYExecutor
+	}
+	exec, err := newExecutor(o.ClientConfig, "POST", req.URL())
 	if err != nil {
 		return err
 	}
