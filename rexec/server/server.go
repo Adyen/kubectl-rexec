@@ -1,16 +1,19 @@
 package server
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,9 +26,27 @@ import (
 // AdmissionReview payloads are a few KiB at most.
 const maxAdmissionReviewBytes = 1 << 20 // 1 MiB
 
-// MaxConcurrentWebhookRequests bounds in-flight /validate-exec handlers;
-// excess requests are rejected with 503 instead of queueing.
+// MaxConcurrentWebhookRequests bounds /validate-exec requests that are
+// decoding and answering a fully received body; excess requests are rejected
+// with 503 instead of queueing.
 var MaxConcurrentWebhookRequests = 64
+
+// MaxWebhookBufferedBytes bounds the memory held by /validate-exec bodies
+// being received. It is charged only for bytes a client has actually sent past
+// the first chunk, so connections that stall mid-body cannot exhaust it cheaply.
+var MaxWebhookBufferedBytes int64 = 64 << 20 // 64 MiB
+
+const webhookBodyChunk = 4 << 10
+
+var webhookBufferedBytes atomic.Int64
+
+func reserveWebhookBytes(n int64) bool {
+	if webhookBufferedBytes.Add(n) > MaxWebhookBufferedBytes {
+		webhookBufferedBytes.Add(-n)
+		return false
+	}
+	return true
+}
 
 // webhookIOTimeout bounds reading the request and writing the response on
 // /validate-exec only; it does not apply to long-running exec sessions.
@@ -382,6 +403,15 @@ func webhookHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The body is fully received before a shared slot is taken, so a caller
+	// that stalls mid-body cannot hold the slots legitimate admission reviews
+	// need; buffered bodies are bounded by MaxWebhookBufferedBytes instead.
+	body, release, ok := readAdmissionReviewBody(w, r)
+	if !ok {
+		return
+	}
+	defer release()
+
 	sem := webhookSemaphore()
 	select {
 	case sem <- struct{}{}:
@@ -392,28 +422,78 @@ func webhookHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many concurrent webhook requests", http.StatusServiceUnavailable)
 		return
 	}
-	execHandler(w, r)
+	admitExec(w, body)
 }
 
 // execHandler is responsible for auditing exec requests and allowing
 // the ones coming through rexec api along with allowlisted users
 func execHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Content-Type") != "application/json" {
-		http.Error(w, "Invalid content type", http.StatusUnsupportedMediaType)
+	body, release, ok := readAdmissionReviewBody(w, r)
+	if !ok {
 		return
 	}
+	defer release()
+	admitExec(w, body)
+}
 
-	// Bound the decoded body: AdmissionReview payloads are small, and an
-	// unbounded decode lets any in-cluster caller exhaust this fail-closed
-	// webhook backend's memory.
-	r.Body = http.MaxBytesReader(w, r.Body, maxAdmissionReviewBytes)
-	var admissionReview admissionv1.AdmissionReview
-	if err := json.NewDecoder(r.Body).Decode(&admissionReview); err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
-			return
+// readAdmissionReviewBody buffers the request body in fixed-size chunks,
+// charging every chunk after the first against MaxWebhookBufferedBytes before
+// allocating it. The returned release func returns the charge and must be
+// called once the body is no longer needed.
+func readAdmissionReviewBody(w http.ResponseWriter, r *http.Request) (io.Reader, func(), bool) {
+	if r.Header.Get("Content-Type") != "application/json" {
+		http.Error(w, "Invalid content type", http.StatusUnsupportedMediaType)
+		return nil, nil, false
+	}
+
+	// Bound the body: AdmissionReview payloads are small, and an unbounded
+	// read lets any in-cluster caller exhaust this fail-closed webhook
+	// backend's memory.
+	body := http.MaxBytesReader(w, r.Body, maxAdmissionReviewBytes)
+	var reserved int64
+	release := func() { webhookBufferedBytes.Add(-reserved) }
+	chunks := [][]byte{make([]byte, 0, webhookBodyChunk)}
+	for {
+		cur := chunks[len(chunks)-1]
+		if len(cur) == cap(cur) {
+			if !reserveWebhookBytes(webhookBodyChunk) {
+				release()
+				recordError("webhook_overloaded")
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "too many concurrent webhook requests", http.StatusServiceUnavailable)
+				return nil, nil, false
+			}
+			reserved += webhookBodyChunk
+			chunks = append(chunks, make([]byte, 0, webhookBodyChunk))
+			continue
 		}
+		n, err := body.Read(cur[len(cur):cap(cur)])
+		chunks[len(chunks)-1] = cur[:len(cur)+n]
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			release()
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+				return nil, nil, false
+			}
+			http.Error(w, fmt.Sprintf("Failed to read request: %v", err), http.StatusBadRequest)
+			return nil, nil, false
+		}
+	}
+
+	readers := make([]io.Reader, len(chunks))
+	for i, c := range chunks {
+		readers[i] = bytes.NewReader(c)
+	}
+	return io.MultiReader(readers...), release, true
+}
+
+func admitExec(w http.ResponseWriter, body io.Reader) {
+	var admissionReview admissionv1.AdmissionReview
+	if err := json.NewDecoder(body).Decode(&admissionReview); err != nil {
 		http.Error(w, fmt.Sprintf("Failed to decode request: %v", err), http.StatusBadRequest)
 		return
 	}

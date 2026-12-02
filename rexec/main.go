@@ -33,6 +33,7 @@ func main() {
 	cmd.Flags().IntVar(&server.MaxStrokesPerLine, "max-strokes-per-line", 0, "set how many keystrokes can be held in the async audit before flush")
 	cmd.Flags().IntVar(&server.MetricsPort, "metrics-port", 9090, "port used to expose prometheus metrics endpoint")
 	cmd.Flags().IntVar(&server.MaxConcurrentWebhookRequests, "max-concurrent-webhook-requests", 64, "maximum in-flight /validate-exec requests; excess requests are rejected with 503")
+	cmd.Flags().Int64Var(&server.MaxWebhookBufferedBytes, "max-webhook-buffered-bytes", 64<<20, "maximum bytes of /validate-exec request bodies buffered across all requests; excess requests are rejected with 503")
 	cmd.Flags().StringVar(&server.ClusterDomain, "cluster-domain", "", "cluster DNS domain (default: detect or cluster.local)")
 	err := cmd.Execute()
 	if err != nil {
