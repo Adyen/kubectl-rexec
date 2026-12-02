@@ -644,3 +644,22 @@ func TestCopyFromPodRemotePathSeparators(t *testing.T) {
 		t.Errorf("remote command = %q, want %q", got, want)
 	}
 }
+
+// Absolute local paths start with a drive letter on Windows, whose colon must
+// not be read as a pod separator.
+func TestRunWithArgsAbsoluteLocalDestination(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "app.log")
+
+	for _, dest := range []string{local, filepath.ToSlash(local)} {
+		o := newDefaultCopyOptions()
+		o.Namespace = "default"
+		o.Clientset = fake.NewSimpleClientset()
+
+		// No pod exists, so reaching the pod lookup means the destination was accepted.
+		err := o.RunWithArgs(context.Background(), "my-pod:/var/log/app.log", dest)
+		want := "pod default/my-pod not found"
+		if err == nil || err.Error() != want {
+			t.Errorf("RunWithArgs(dest=%q) error = %v, want %q", dest, err, want)
+		}
+	}
+}

@@ -252,7 +252,7 @@ func (o *CopyOptions) RunWithArgs(ctx context.Context, src, dest string) error {
 		return err
 	}
 
-	destSpec, err := parseFileSpec(dest, o.Namespace)
+	destSpec, err := parseDestinationSpec(dest, o.Namespace)
 	if err != nil {
 		return err
 	}
@@ -575,6 +575,16 @@ func computeSafeTarget(name, destPath, baseAbs, srcBase string, destIsDir bool) 
 	}
 
 	return targetAbs, nil
+}
+
+// parseDestinationSpec parses the copy destination, which can only be a local path.
+func parseDestinationSpec(spec, defaultNamespace string) (*fileSpec, error) {
+	// On Windows clients the colon in "C:\dir" is part of a drive letter, not a
+	// pod separator. VolumeName is always empty on other operating systems.
+	if filepath.VolumeName(spec) != "" {
+		return &fileSpec{File: spec}, nil
+	}
+	return parseFileSpec(spec, defaultNamespace)
 }
 
 func parseFileSpec(spec, defaultNamespace string) (*fileSpec, error) {
