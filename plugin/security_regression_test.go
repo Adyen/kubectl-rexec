@@ -169,6 +169,9 @@ func TestRegressionCpTerminalSanitization(t *testing.T) {
 	if got := sanitizeTerminal("\x1b[2J\x1b[Hrm -rf\x07\nok"); got != "[2J[Hrm -rf\nok" {
 		t.Fatalf("sanitizeTerminal = %q", got)
 	}
+	if got := sanitizeTerminal("a\u009d52;c;x\u009cb\u009bc"); got != "a52;c;xbc" {
+		t.Fatalf("sanitizeTerminal did not strip C1 controls: %q", got)
+	}
 
 	// tar entry warnings carry pod-controlled names
 	var buf bytes.Buffer
