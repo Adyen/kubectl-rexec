@@ -130,11 +130,17 @@ func TestRegressionNilAdmissionRequestRejected(t *testing.T) {
 
 type deadlineRecorder struct {
 	*httptest.ResponseRecorder
-	deadline time.Time
+	deadline      time.Time
+	writeDeadline time.Time
 }
 
 func (w *deadlineRecorder) SetReadDeadline(t time.Time) error {
 	w.deadline = t
+	return nil
+}
+
+func (w *deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	w.writeDeadline = t
 	return nil
 }
 
@@ -149,6 +155,9 @@ func TestRegressionWebhookSetsBodyDeadline(t *testing.T) {
 
 	if w.deadline.Before(before.Add(time.Second)) || w.deadline.After(time.Now().Add(30*time.Second)) {
 		t.Fatalf("webhook body read deadline = %v, want a short nonzero deadline", w.deadline)
+	}
+	if w.writeDeadline.Before(before.Add(time.Second)) || w.writeDeadline.After(time.Now().Add(30*time.Second)) {
+		t.Fatalf("webhook write deadline = %v, want a short nonzero deadline", w.writeDeadline)
 	}
 	if w.Code != http.StatusOK {
 		t.Fatalf("valid AdmissionReview: status = %d, body = %q", w.Code, w.Body.String())

@@ -23,6 +23,30 @@ import (
 // AdmissionReview payloads are a few KiB at most.
 const maxAdmissionReviewBytes = 1 << 20 // 1 MiB
 
+// MaxConcurrentWebhookRequests bounds in-flight /validate-exec handlers;
+// excess requests are rejected with 503 instead of queueing.
+var MaxConcurrentWebhookRequests = 64
+
+// webhookIOTimeout bounds reading the request and writing the response on
+// /validate-exec only; it does not apply to long-running exec sessions.
+const webhookIOTimeout = 10 * time.Second
+
+var (
+	webhookSem     chan struct{}
+	webhookSemOnce sync.Once
+)
+
+func webhookSemaphore() chan struct{} {
+	webhookSemOnce.Do(func() {
+		n := MaxConcurrentWebhookRequests
+		if n < 1 {
+			n = 64
+		}
+		webhookSem = make(chan struct{}, n)
+	})
+	return webhookSem
+}
+
 const maxRecordingSessions = 128
 const maxRecordingSessionsPerUser = 16
 
@@ -342,9 +366,30 @@ func ensureValidToken() error {
 }
 
 func webhookHandler(w http.ResponseWriter, r *http.Request) {
-	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+	// Deadlines are set before the semaphore check so that the 503 below
+	// cannot block on a slow body upload or a client that stops reading, and
+	// so that an admitted request cannot hold its slot on a stalled write.
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(webhookIOTimeout)
+	if err := rc.SetReadDeadline(deadline); err != nil {
 		recordError("webhook_deadline")
 		http.Error(w, "webhook read deadline unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if err := rc.SetWriteDeadline(deadline); err != nil {
+		recordError("webhook_deadline")
+		http.Error(w, "webhook write deadline unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	sem := webhookSemaphore()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	default:
+		recordError("webhook_overloaded")
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many concurrent webhook requests", http.StatusServiceUnavailable)
 		return
 	}
 	execHandler(w, r)
