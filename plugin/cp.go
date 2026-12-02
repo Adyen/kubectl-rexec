@@ -152,6 +152,18 @@ func (w *idleWatch) stop() bool {
 	return w.stalled
 }
 
+// terminalSafeError renders a wrapped error through sanitizeTerminalLine.
+// Filesystem and path errors embed the target path, which ends in a
+// pod-controlled tar entry name; the original error stays reachable for
+// errors.Is/As.
+type terminalSafeError struct{ err error }
+
+func terminalSafe(err error) error { return terminalSafeError{err: err} }
+
+func (e terminalSafeError) Error() string { return sanitizeTerminalLine(e.err.Error()) }
+
+func (e terminalSafeError) Unwrap() error { return e.err }
+
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
@@ -582,7 +594,7 @@ func (o *CopyOptions) extractTar(reader io.Reader, destPath, srcBase string) err
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("tar read error: %v", err)
+			return fmt.Errorf("tar read error: %w", terminalSafe(err))
 		}
 		if err := limits.add(header); err != nil {
 			return err
@@ -618,35 +630,35 @@ func (o *CopyOptions) processTarEntry(header *tar.Header, tarReader *tar.Reader,
 	case tar.TypeDir:
 		resolved, err := securejoin.SecureJoin(root, rel)
 		if err != nil {
-			return fmt.Errorf("mkdir failed: %v", err)
+			return fmt.Errorf("mkdir failed: %w", terminalSafe(err))
 		}
 		if err := os.MkdirAll(resolved, os.FileMode(header.Mode)); err != nil {
-			return fmt.Errorf("mkdir failed: %v", err)
+			return fmt.Errorf("mkdir failed: %w", terminalSafe(err))
 		}
 	case tar.TypeReg:
 		if dir := filepath.Dir(rel); dir != "." {
 			resolvedDir, err := securejoin.SecureJoin(root, dir)
 			if err != nil {
-				return fmt.Errorf("mkdir failed: %v", err)
+				return fmt.Errorf("mkdir failed: %w", terminalSafe(err))
 			}
 			if err := os.MkdirAll(resolvedDir, 0755); err != nil {
-				return fmt.Errorf("mkdir failed: %v", err)
+				return fmt.Errorf("mkdir failed: %w", terminalSafe(err))
 			}
 		}
 		resolved, err := securejoin.SecureJoin(root, rel)
 		if err != nil {
-			return fmt.Errorf("create file failed: %v", err)
+			return fmt.Errorf("create file failed: %w", terminalSafe(err))
 		}
 		f, err := os.OpenFile(resolved, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(header.Mode))
 		if err != nil {
-			return fmt.Errorf("create file failed: %v", err)
+			return fmt.Errorf("create file failed: %w", terminalSafe(err))
 		}
 		_, copyErr := io.Copy(f, tarReader)
 		if closeErr := f.Close(); closeErr != nil && copyErr == nil {
-			return fmt.Errorf("close file failed: %v", closeErr)
+			return fmt.Errorf("close file failed: %w", terminalSafe(closeErr))
 		}
 		if copyErr != nil {
-			return fmt.Errorf("write failed: %v", copyErr)
+			return fmt.Errorf("write failed: %w", terminalSafe(copyErr))
 		}
 	case tar.TypeSymlink:
 		//nolint:errcheck
@@ -684,14 +696,14 @@ func computeSafeTarget(name, destPath, baseAbs, srcBase string, destIsDir bool) 
 		}
 		rel, err := filepath.Rel(srcBase, cleanName)
 		if err != nil {
-			return "", fmt.Errorf("failed to calculate relative path: %v", err)
+			return "", fmt.Errorf("failed to calculate relative path: %w", terminalSafe(err))
 		}
 		target = filepath.Join(destPath, rel)
 	}
 
 	targetAbs, err := filepath.Abs(filepath.Clean(target))
 	if err != nil {
-		return "", fmt.Errorf("invalid target path: %v", err)
+		return "", fmt.Errorf("invalid target path: %w", terminalSafe(err))
 	}
 
 	rel, err := filepath.Rel(baseAbs, targetAbs)

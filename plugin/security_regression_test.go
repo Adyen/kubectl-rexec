@@ -8,8 +8,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -287,5 +289,84 @@ func TestSanitizeTerminalLine(t *testing.T) {
 	}
 	if got := sanitizeTerminalLine("plain/ünïcode name.txt"); got != "plain/ünïcode name.txt" {
 		t.Fatalf("printable names must be unchanged, got %q", got)
+	}
+}
+
+// Filesystem errors embed the target path, which ends in the pod-controlled
+// tar entry name; they must not carry terminal escapes or line breaks.
+// Windows rejects control characters in file names, so there the first entry
+// already fails on its own creation instead of on the planned collision.
+func TestRegressionCpFilesystemErrorsSanitizeTarNames(t *testing.T) {
+	const evil = "d/\x1b]52;c;Y2xpcGJvYXJk\x07x\nError: forged"
+	cases := []struct {
+		name        string
+		entries     []*tar.Header
+		want        string
+		wantWindows string
+	}{
+		{
+			// a directory already occupies the file's path, so OpenFile fails
+			name: "open",
+			entries: []*tar.Header{
+				{Name: evil, Mode: 0o755, Typeflag: tar.TypeDir},
+				{Name: evil, Mode: 0o644, Typeflag: tar.TypeReg},
+			},
+			want:        "create file failed",
+			wantWindows: "mkdir failed",
+		},
+		{
+			// a regular file occupies the parent path, so MkdirAll fails
+			name: "mkdir",
+			entries: []*tar.Header{
+				{Name: evil, Mode: 0o644, Typeflag: tar.TypeReg},
+				{Name: evil + "/child", Mode: 0o644, Typeflag: tar.TypeReg},
+			},
+			want:        "mkdir failed",
+			wantWindows: "create file failed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.want
+			if runtime.GOOS == "windows" {
+				want = tc.wantWindows
+			}
+			buf := writeTarHeaders(t, tc.entries)
+			err := (&CopyOptions{IOStreams: genericiooptions.IOStreams{ErrOut: io.Discard}}).extractTar(buf, t.TempDir(), "d")
+			assertTerminalSafePathError(t, err, want, `x\nError: forged`)
+		})
+	}
+}
+
+// writeTarHeaders builds a tar of header-only entries (no content).
+func writeTarHeaders(t *testing.T, headers []*tar.Header) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, h := range headers {
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return &buf
+}
+
+func assertTerminalSafePathError(t *testing.T, err error, want, escaped string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	if strings.ContainsAny(err.Error(), "\x1b\x07\n\r") {
+		t.Fatalf("error leaked terminal control characters: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), escaped) {
+		t.Fatalf("line break in tar name should be shown escaped as %q, got %q", escaped, err.Error())
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		t.Fatalf("underlying *os.PathError must stay reachable, got %T", errors.Unwrap(err))
 	}
 }
