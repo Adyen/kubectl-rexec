@@ -8,6 +8,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -287,5 +288,64 @@ func TestSanitizeTerminalLine(t *testing.T) {
 	}
 	if got := sanitizeTerminalLine("plain/ünïcode name.txt"); got != "plain/ünïcode name.txt" {
 		t.Fatalf("printable names must be unchanged, got %q", got)
+	}
+}
+
+// Filesystem errors embed the target path, which ends in the pod-controlled
+// tar entry name; they must not carry terminal escapes or line breaks.
+func TestRegressionCpFilesystemErrorsSanitizeTarNames(t *testing.T) {
+	const evil = "d/\x1b]52;c;Y2xpcGJvYXJk\x07x\nError: forged"
+	cases := []struct {
+		name    string
+		entries []*tar.Header
+		want    string
+	}{
+		{
+			// a directory already occupies the file's path, so OpenFile fails
+			name: "open",
+			entries: []*tar.Header{
+				{Name: evil, Mode: 0o755, Typeflag: tar.TypeDir},
+				{Name: evil, Mode: 0o644, Typeflag: tar.TypeReg},
+			},
+			want: "create file failed",
+		},
+		{
+			// a regular file occupies the parent path, so MkdirAll fails
+			name: "mkdir",
+			entries: []*tar.Header{
+				{Name: evil, Mode: 0o644, Typeflag: tar.TypeReg},
+				{Name: evil + "/child", Mode: 0o644, Typeflag: tar.TypeReg},
+			},
+			want: "mkdir failed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			tw := tar.NewWriter(&buf)
+			for _, h := range tc.entries {
+				if err := tw.WriteHeader(h); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			err := (&CopyOptions{IOStreams: genericiooptions.IOStreams{ErrOut: io.Discard}}).extractTar(&buf, t.TempDir(), "d")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if strings.ContainsAny(err.Error(), "\x1b\x07\n\r") {
+				t.Fatalf("error leaked terminal control characters: %q", err.Error())
+			}
+			if !strings.Contains(err.Error(), `x\nError: forged`) {
+				t.Fatalf("line break in tar name should be shown escaped, got %q", err.Error())
+			}
+			var pathErr *os.PathError
+			if !errors.As(err, &pathErr) {
+				t.Fatalf("underlying *os.PathError must stay reachable, got %T", errors.Unwrap(err))
+			}
+		})
 	}
 }
