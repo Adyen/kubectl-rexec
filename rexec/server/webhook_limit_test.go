@@ -7,6 +7,10 @@ import (
 	"testing"
 )
 
+func newDeadlineRecorder() *deadlineRecorder {
+	return &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+}
+
 func TestWebhookHandlerRejectsWhenSaturated(t *testing.T) {
 	sem := webhookSemaphore()
 	for i := 0; i < cap(sem); i++ {
@@ -24,7 +28,7 @@ func TestWebhookHandlerRejectsWhenSaturated(t *testing.T) {
 	}
 	defer drain()
 
-	rr := httptest.NewRecorder()
+	rr := newDeadlineRecorder()
 	webhookHandler(rr, httptest.NewRequest(http.MethodPost, "/validate-exec", strings.NewReader("{}")))
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
@@ -35,17 +39,32 @@ func TestWebhookHandlerRejectsWhenSaturated(t *testing.T) {
 	if rr.Header().Get("Retry-After") == "" {
 		t.Fatal("missing Retry-After header")
 	}
+	if rr.deadline.IsZero() || rr.writeDeadline.IsZero() {
+		t.Fatal("read and write deadlines must be set even when the request is rejected")
+	}
 
 	drain()
 
-	// The recorder has no read deadline support, so the handler still 503s,
-	// but it must get past the semaphore and release its slot afterwards.
-	rr = httptest.NewRecorder()
+	rr = newDeadlineRecorder()
 	webhookHandler(rr, httptest.NewRequest(http.MethodPost, "/validate-exec", strings.NewReader("{}")))
 	if strings.Contains(rr.Body.String(), "too many concurrent") {
 		t.Fatal("request rejected despite free capacity")
 	}
+	if rr.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status = %d, want request to reach execHandler (%d)", rr.Code, http.StatusUnsupportedMediaType)
+	}
 	if len(sem) != 0 {
 		t.Fatalf("semaphore slot leaked: %d held", len(sem))
+	}
+}
+
+func TestWebhookHandlerFailsClosedWithoutWriteDeadline(t *testing.T) {
+	rr := httptest.NewRecorder()
+	webhookHandler(rr, httptest.NewRequest(http.MethodPost, "/validate-exec", strings.NewReader("{}")))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	}
+	if len(webhookSemaphore()) != 0 {
+		t.Fatal("semaphore slot held after deadline failure")
 	}
 }
