@@ -214,7 +214,7 @@ func (l *tarLimits) add(header *tar.Header) error {
 	}
 	if header.Typeflag == tar.TypeReg {
 		if header.Size < 0 {
-			return fmt.Errorf("tar entry %s has a negative size", sanitizeTerminal(header.Name))
+			return fmt.Errorf("tar entry %s has a negative size", sanitizeTerminalLine(header.Name))
 		}
 		l.totalBytes += header.Size
 		if l.totalBytes > l.maxBytes {
@@ -265,6 +265,31 @@ func sanitizeTerminal(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// sanitizeTerminalLine is sanitizeTerminal for pod-controlled values embedded
+// in a single diagnostic line (tar entry names, link targets): line breaks and
+// tabs are shown escaped rather than kept, so a crafted name cannot end the
+// line and print forged diagnostics after it.
+func sanitizeTerminalLine(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\u2028', '\u2029':
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			if !unicode.IsControl(r) {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
 }
 
 // NewCmdCp creates a new 'cp' command for the rexec plugin.
@@ -625,13 +650,13 @@ func (o *CopyOptions) processTarEntry(header *tar.Header, tarReader *tar.Reader,
 		}
 	case tar.TypeSymlink:
 		//nolint:errcheck
-		_, _ = fmt.Fprintf(o.IOStreams.ErrOut, "Warning: skipping symlink %s -> %s (symlinks not supported for security)\n", sanitizeTerminal(header.Name), sanitizeTerminal(header.Linkname))
+		_, _ = fmt.Fprintf(o.IOStreams.ErrOut, "Warning: skipping symlink %s -> %s (symlinks not supported for security)\n", sanitizeTerminalLine(header.Name), sanitizeTerminalLine(header.Linkname))
 	case tar.TypeLink:
 		//nolint:errcheck
-		_, _ = fmt.Fprintf(o.IOStreams.ErrOut, "Warning: skipping hard link %s -> %s (hard links not supported for security)\n", sanitizeTerminal(header.Name), sanitizeTerminal(header.Linkname))
+		_, _ = fmt.Fprintf(o.IOStreams.ErrOut, "Warning: skipping hard link %s -> %s (hard links not supported for security)\n", sanitizeTerminalLine(header.Name), sanitizeTerminalLine(header.Linkname))
 	default:
 		//nolint:errcheck
-		_, _ = fmt.Fprintf(o.IOStreams.ErrOut, "Warning: skipping unsupported tar entry %s (type %d)\n", sanitizeTerminal(header.Name), header.Typeflag)
+		_, _ = fmt.Fprintf(o.IOStreams.ErrOut, "Warning: skipping unsupported tar entry %s (type %d)\n", sanitizeTerminalLine(header.Name), header.Typeflag)
 	}
 	return nil
 }
