@@ -1,10 +1,12 @@
 package server
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newDeadlineRecorder() *deadlineRecorder {
@@ -58,11 +60,31 @@ func TestWebhookHandlerRejectsWhenSaturated(t *testing.T) {
 	}
 }
 
+type noWriteDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	readDeadlineSet bool
+}
+
+func (w *noWriteDeadlineRecorder) SetReadDeadline(time.Time) error {
+	w.readDeadlineSet = true
+	return nil
+}
+
+func (w *noWriteDeadlineRecorder) SetWriteDeadline(time.Time) error {
+	return errors.New("write deadline unsupported")
+}
+
 func TestWebhookHandlerFailsClosedWithoutWriteDeadline(t *testing.T) {
-	rr := httptest.NewRecorder()
+	rr := &noWriteDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 	webhookHandler(rr, httptest.NewRequest(http.MethodPost, "/validate-exec", strings.NewReader("{}")))
+	if !rr.readDeadlineSet {
+		t.Fatal("read deadline was not attempted before the write deadline")
+	}
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	}
+	if !strings.Contains(rr.Body.String(), "write deadline unavailable") {
+		t.Fatalf("unexpected body %q", rr.Body.String())
 	}
 	if len(webhookSemaphore()) != 0 {
 		t.Fatal("semaphore slot held after deadline failure")
