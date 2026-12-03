@@ -452,8 +452,11 @@ func (o *CopyOptions) copyFromPod(ctx context.Context, src, dest *fileSpec) erro
 
 	// src.File is a path inside the container: use "path", not "filepath", which
 	// would rewrite it with the client OS separator (backslashes on Windows).
-	srcDir := path.Dir(src.File)
-	srcBase := path.Base(src.File)
+	// Clean first so a trailing slash ("/var/log/") does not leave path.Dir
+	// pointing at the directory itself.
+	srcPath := path.Clean(src.File)
+	srcDir := path.Dir(srcPath)
+	srcBase := path.Base(srcPath)
 	command := []string{"tar", "cf", "-", "-C", srcDir, "--", srcBase}
 
 	// The pod controls both streams: cap stdout hard (it becomes local files
