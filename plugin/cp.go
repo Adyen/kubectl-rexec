@@ -263,26 +263,25 @@ func (t *truncatingBuffer) String() string {
 	return t.buf.String()
 }
 
-// sanitizeTerminal strips control characters from pod-controlled strings
-// before they reach the user's terminal, so a workload cannot inject escape
-// sequences (cursor movement, color bombs, OSC clipboard, ...) into cp
-// warnings or error messages.
-func sanitizeTerminal(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' {
-			return r
-		}
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, s)
+// sanitizeTerminalBlock renders pod-controlled multi-line output (stderr) for
+// the terminal. Each line is sanitized with sanitizeTerminalLine and placed
+// under a fixed "  | " prefix, so the output stays readable but the pod can
+// neither inject escape sequences nor start a line that looks like the
+// plugin's own diagnostics.
+func sanitizeTerminalBlock(s string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(strings.TrimSpace(s), "\n") {
+		b.WriteString("\n  | ")
+		b.WriteString(sanitizeTerminalLine(strings.TrimRight(line, "\r")))
+	}
+	return b.String()
 }
 
-// sanitizeTerminalLine is sanitizeTerminal for pod-controlled values embedded
-// in a single diagnostic line (tar entry names, link targets): line breaks and
-// tabs are shown escaped rather than kept, so a crafted name cannot end the
-// line and print forged diagnostics after it.
+// sanitizeTerminalLine sanitizes pod-controlled values embedded in a single
+// diagnostic line (tar entry names, link targets, error text): control
+// characters such as escape sequences are stripped so a workload cannot drive
+// the user's terminal, and line breaks and tabs are shown escaped so a crafted
+// value cannot end the line and print forged diagnostics after it.
 func sanitizeTerminalLine(s string) string {
 	var b strings.Builder
 	for _, r := range s {
@@ -510,9 +509,7 @@ func (o *CopyOptions) handleExecError(execErr error, stderrStr string, src *file
 	}
 
 	if stderrStr != "" {
-		// stderr is pod-controlled: strip control characters so a workload
-		// cannot inject terminal escape sequences into the printed error.
-		return fmt.Errorf("pod %s: %s", podRef, strings.TrimSpace(sanitizeTerminal(stderrStr)))
+		return fmt.Errorf("pod %s: remote command failed:%s", podRef, sanitizeTerminalBlock(stderrStr))
 	}
 
 	return fmt.Errorf("pod %s: command failed: %v", podRef, execErr)
