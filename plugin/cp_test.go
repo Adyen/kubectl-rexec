@@ -613,6 +613,17 @@ func validateTarResult(t *testing.T, header *tar.Header, targetPath string, want
 // The remote path belongs to the container, so the tar command must keep
 // forward slashes whatever OS the client runs on.
 func TestCopyFromPodRemotePathSeparators(t *testing.T) {
+	assertCopyFromPodCommand(t, "/var/log/app.log", "tar cf - -C /var/log -- app.log")
+}
+
+// A trailing slash on a remote directory must not make tar look for the
+// directory inside itself (e.g. /var/log/log).
+func TestCopyFromPodRemotePathTrailingSlash(t *testing.T) {
+	assertCopyFromPodCommand(t, "/var/log/", "tar cf - -C /var -- log")
+}
+
+func assertCopyFromPodCommand(t *testing.T, remotePath, want string) {
+	t.Helper()
 	var command []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		command = r.URL.Query()["command"]
@@ -633,13 +644,12 @@ func TestCopyFromPodRemotePathSeparators(t *testing.T) {
 		},
 	}
 
-	src := &fileSpec{PodName: "my-pod", PodNamespace: "default", File: "/var/log/app.log"}
+	src := &fileSpec{PodName: "my-pod", PodNamespace: "default", File: remotePath}
 	// The server rejects the exec request; only the requested command matters.
 	if err := o.copyFromPod(context.Background(), src, &fileSpec{File: t.TempDir()}); err == nil {
 		t.Fatal("expected the rejected exec request to return an error")
 	}
 
-	want := "tar cf - -C /var/log -- app.log"
 	if got := strings.Join(command, " "); got != want {
 		t.Errorf("remote command = %q, want %q", got, want)
 	}
