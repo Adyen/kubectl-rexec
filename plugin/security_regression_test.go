@@ -168,11 +168,11 @@ func TestRegressionCpResourceLimits(t *testing.T) {
 // user's terminal via warnings and errors; control characters must be
 // stripped so a workload cannot inject escape sequences.
 func TestRegressionCpTerminalSanitization(t *testing.T) {
-	if got := sanitizeTerminal("\x1b[2J\x1b[Hrm -rf\x07\nok"); got != "[2J[Hrm -rf\nok" {
-		t.Fatalf("sanitizeTerminal = %q", got)
+	if got := sanitizeTerminalLine("\x1b[2J\x1b[Hrm -rf\x07"); got != "[2J[Hrm -rf" {
+		t.Fatalf("sanitizeTerminalLine = %q", got)
 	}
-	if got := sanitizeTerminal("a\u009d52;c;x\u009cb\u009bc"); got != "a52;c;xbc" {
-		t.Fatalf("sanitizeTerminal did not strip C1 controls: %q", got)
+	if got := sanitizeTerminalLine("a\u009d52;c;x\u009cb\u009bc"); got != "a52;c;xbc" {
+		t.Fatalf("sanitizeTerminalLine did not strip C1 controls: %q", got)
 	}
 
 	// tar entry warnings carry pod-controlled names
@@ -204,6 +204,33 @@ func TestRegressionCpTerminalSanitization(t *testing.T) {
 	}
 }
 
+// Pod stderr is shown multi-line for readability, but every line must sit
+// under the plugin's fixed prefix so the pod cannot print a line that looks
+// like the plugin's own output.
+func TestRegressionCpStderrCannotForgeLines(t *testing.T) {
+	stderr := "tar: foo: Cannot stat\r\n" +
+		"Error: forged one\n" +
+		"x\rError: forged two\u2028Error: forged three\n" +
+		"\x1b]52;c;Y2xpcGJvYXJk\x07tail\n"
+	o := &CopyOptions{}
+	err := o.handleExecError(errors.New("stream failed"), stderr, &fileSpec{PodName: "p", PodNamespace: "ns", File: "/f"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	want := "pod ns/p: remote command failed:\n" +
+		"  | tar: foo: Cannot stat\n" +
+		"  | Error: forged one\n" +
+		`  | x\rError: forged two\u2028Error: forged three` + "\n" +
+		"  | ]52;c;Y2xpcGJvYXJktail"
+	if err.Error() != want {
+		t.Fatalf("error =\n%s\nwant\n%s", err.Error(), want)
+	}
+	for _, line := range strings.Split(err.Error(), "\n")[1:] {
+		if !strings.HasPrefix(line, "  | ") {
+			t.Fatalf("stderr line %q is not under the fixed prefix", line)
+		}
+	}
+}
 func TestRegressionCpTraversalErrorsSanitizeTarNames(t *testing.T) {
 	for _, name := range []string{
 		"../\x1b]52;c;Y2xpcGJvYXJk\x07stolen",
