@@ -527,6 +527,11 @@ func (o *CopyOptions) resolveContainer(pod *corev1.Pod) (string, error) {
 				return o.Container, nil
 			}
 		}
+		for _, c := range pod.Spec.EphemeralContainers {
+			if c.Name == o.Container {
+				return o.Container, nil
+			}
+		}
 		return "", fmt.Errorf("container %q not found in pod %s/%s", o.Container, pod.Namespace, pod.Name)
 	}
 
