@@ -673,3 +673,50 @@ func TestRunWithArgsAbsoluteLocalDestination(t *testing.T) {
 		}
 	}
 }
+
+// cp -c names a container the same way exec does. An ephemeral container is a
+// real container in the pod spec, so it must resolve before any API call.
+func TestResolveContainerEphemeral(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers:     []corev1.Container{{Name: "app"}},
+			InitContainers: []corev1.Container{{Name: "init"}},
+			EphemeralContainers: []corev1.EphemeralContainer{{
+				EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debugger"},
+			}},
+		},
+	}
+
+	tests := []struct {
+		name      string
+		container string
+		want      string
+		wantErr   string
+	}{
+		{name: "regular", container: "app", want: "app"},
+		{name: "init", container: "init", want: "init"},
+		{name: "ephemeral", container: "debugger", want: "debugger"},
+		{name: "missing", container: "missing", wantErr: `container "missing" not found in pod default/my-pod`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := newDefaultCopyOptions()
+			o.Container = tt.container
+			got, err := o.resolveContainer(pod)
+			if tt.wantErr != "" {
+				if err == nil || err.Error() != tt.wantErr {
+					t.Fatalf("err = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveContainer(%q) error = %v", tt.container, err)
+			}
+			if got != tt.want {
+				t.Fatalf("resolveContainer(%q) = %q, want %q", tt.container, got, tt.want)
+			}
+		})
+	}
+}
