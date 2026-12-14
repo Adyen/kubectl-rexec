@@ -33,7 +33,7 @@ jobs:
             node-image: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
             cluster-name: "rexec-e2e-1-37"
     env:
-      GO_VERSION: "1.27.4"
+      GO_VERSION: "1.27.5"
       KIND_VERSION: ${{ matrix.kind-version }}
       KUBECTL_VERSION: ${{ matrix.kubectl-version }}
       REXEC_CLUSTER_NAME: ${{ matrix.cluster-name }}
