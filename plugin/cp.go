@@ -517,20 +517,8 @@ func (o *CopyOptions) handleExecError(execErr error, stderrStr string, src *file
 
 func (o *CopyOptions) resolveContainer(pod *corev1.Pod) (string, error) {
 	if o.Container != "" {
-		for _, c := range pod.Spec.Containers {
-			if c.Name == o.Container {
-				return o.Container, nil
-			}
-		}
-		for _, c := range pod.Spec.InitContainers {
-			if c.Name == o.Container {
-				return o.Container, nil
-			}
-		}
-		for _, c := range pod.Spec.EphemeralContainers {
-			if c.Name == o.Container {
-				return o.Container, nil
-			}
+		if podHasContainer(pod, o.Container) {
+			return o.Container, nil
 		}
 		return "", fmt.Errorf("container %q not found in pod %s/%s", o.Container, pod.Namespace, pod.Name)
 	}
@@ -540,6 +528,25 @@ func (o *CopyOptions) resolveContainer(pod *corev1.Pod) (string, error) {
 		return "", err
 	}
 	return container.Name, nil
+}
+
+func podHasContainer(pod *corev1.Pod, name string) bool {
+	for _, c := range pod.Spec.Containers {
+		if c.Name == name {
+			return true
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		if c.Name == name {
+			return true
+		}
+	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *CopyOptions) executeRemote(ctx context.Context, pod *corev1.Pod, container string, command []string, stdout, stderr io.Writer) error {
