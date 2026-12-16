@@ -644,7 +644,9 @@ func (o *CopyOptions) processTarEntry(header *tar.Header, tarReader *tar.Reader,
 		if err != nil {
 			return fmt.Errorf("mkdir failed: %w", terminalSafe(err))
 		}
-		if err := os.MkdirAll(resolved, os.FileMode(header.Mode)); err != nil {
+		// Keep the directory writable for the user, or a read-only one would
+		// reject the files extracted into it.
+		if err := os.MkdirAll(resolved, os.FileMode(header.Mode)|0700); err != nil {
 			return fmt.Errorf("mkdir failed: %w", terminalSafe(err))
 		}
 	case tar.TypeReg:

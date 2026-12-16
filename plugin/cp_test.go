@@ -211,6 +211,39 @@ func TestExtractTarDirectory(t *testing.T) {
 	})
 }
 
+func TestExtractTarReadOnlyDirectory(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, header := range []*tar.Header{
+		{Name: "mydir/", Mode: 0555, Typeflag: tar.TypeDir},
+		{Name: "mydir/" + myFileTxt, Mode: 0444, Size: int64(len(contentStr)), Typeflag: tar.TypeReg},
+	} {
+		if err := tw.WriteHeader(header); err != nil {
+			t.Fatalf("failed to write header: %v", err)
+		}
+		if header.Typeflag == tar.TypeReg {
+			if _, err := tw.Write([]byte(contentStr)); err != nil {
+				t.Fatalf("failed to write content: %v", err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("failed to close tar: %v", err)
+	}
+
+	dest := t.TempDir()
+	if err := newDefaultCopyOptions().extractTar(&buf, dest, "mydir"); err != nil {
+		t.Fatalf("extractTar() error = %v", err)
+	}
+	content, err := os.ReadFile(filepath.Join(dest, "mydir", myFileTxt))
+	if err != nil {
+		t.Fatalf("failed to read extracted file: %v", err)
+	}
+	if string(content) != contentStr {
+		t.Errorf("content = %q, want %q", content, contentStr)
+	}
+}
+
 func TestExtractTarCurrentDirectoryToNewDestination(t *testing.T) {
 	runExtractTarScenarioCase(t, extractTarScenario{
 		name:       "current directory",
