@@ -356,6 +356,56 @@ func TestRegressionTransportGate(t *testing.T) {
 	}
 }
 
+// The kubelet reads stdin and tty with FormValue, which also looks at a form
+// body. A body could turn a one-off session interactive after the URL was
+// checked, so exec requests that carry one must be rejected.
+func TestRegressionExecRequestBodyRejected(t *testing.T) {
+	oldNames := RequestHeaderAllowedNames
+	t.Cleanup(func() { RequestHeaderAllowedNames = oldNames })
+	RequestHeaderAllowedNames = nil
+
+	cases := []struct {
+		name         string
+		body         string
+		chunked      bool
+		wantRejected bool
+	}{
+		{"no body passes", "", false, false},
+		{"body with length rejected", "input=1", false, true},
+		{"chunked body rejected", "input=1", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			req := httptest.NewRequest(http.MethodPost,
+				"/apis/audit.adyen.internal/v1beta1/namespaces/ns/pods/pod/exec?command=sh&stdout=true", body)
+			if tc.chunked {
+				req.ContentLength = -1
+				req.TransferEncoding = []string{"chunked"}
+			}
+			req.Header.Set("X-Remote-User", "alice")
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "SPDY/3.1")
+			req = withFrontProxyCert(req, "front-proxy-client")
+			req = mux.SetURLVars(req, map[string]string{"namespace": "ns", "pod": "pod"})
+
+			rr := httptest.NewRecorder()
+			rexecHandler(rr, req)
+
+			// As above: accepted requests fail later with a 500 in tests.
+			rejected := rr.Code == http.StatusBadRequest
+			if rejected != tc.wantRejected {
+				t.Fatalf("rejected = %v (status %d, body %q), want rejected = %v",
+					rejected, rr.Code, rr.Body.String(), tc.wantRejected)
+			}
+		})
+	}
+}
+
 // The webhook body must be bounded; oversized AdmissionReviews get a 413.
 func TestRegressionExecHandlerRejectsOversizedBody(t *testing.T) {
 	big := bytes.Repeat([]byte("a"), maxAdmissionReviewBytes)

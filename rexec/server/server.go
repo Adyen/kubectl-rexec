@@ -176,6 +176,15 @@ func rexecHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An exec request never has a body. The kubelet reads its options with
+	// FormValue, so a form body could switch stdin or tty on after we decided
+	// from the URL that the session needs no recording.
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		recordError("request_body")
+		http.Error(w, "exec requests must not have a body", http.StatusBadRequest)
+		return
+	}
+
 	// Interactive sessions are only auditable over WebSocket: the audit tap in
 	// TCPLogger parses WebSocket frames, and SPDY streams would be proxied
 	// without any keystroke auditing. Reject instead of serving an unaudited
