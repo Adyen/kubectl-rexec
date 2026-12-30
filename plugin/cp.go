@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	utilexec "k8s.io/client-go/util/exec"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/cmd/util/podcmd"
 	"k8s.io/kubectl/pkg/scheme"
@@ -67,8 +69,9 @@ const (
 	defaultMaxArchiveBytes = 512 << 20 // 512 MiB
 	// defaultMaxEntries bounds the tar entry count against metadata bombs.
 	defaultMaxEntries = 100_000
-	// maxStderrBytes bounds the pod's stderr; it is only used for error
-	// messages, so excess is truncated with a marker instead of failing.
+	// maxStderrBytes bounds the pod's stderr; it is only used for messages and
+	// to recognize tar's warnings, so excess is truncated with a marker instead
+	// of failing.
 	maxStderrBytes = 4 << 20 // 4 MiB
 	// defaultIdleTimeout bounds how long the pod may keep the stream open
 	// without sending data. It is an inactivity limit, not a total deadline,
@@ -459,7 +462,8 @@ func (o *CopyOptions) copyFromPod(ctx context.Context, src, dest *fileSpec) erro
 	command := []string{"tar", "cf", "-", "-C", srcDir, "--", srcBase}
 
 	// The pod controls both streams: cap stdout hard (it becomes local files
-	// and memory) and truncate stderr softly (it only feeds error messages).
+	// and memory) and truncate stderr softly (it feeds messages and the check
+	// for tar's warnings).
 	var stdout bytes.Buffer
 	cappedStdout := &cappedWriter{w: &stdout, max: o.maxArchiveBytes()}
 	stderr := &truncatingBuffer{max: maxStderrBytes}
@@ -474,7 +478,15 @@ func (o *CopyOptions) copyFromPod(ctx context.Context, src, dest *fileSpec) erro
 		if cappedStdout.exceeded() {
 			return fmt.Errorf("archive from pod exceeds the %d byte limit (raise with --cp-max-archive-size)", o.maxArchiveBytes())
 		}
-		return o.handleExecError(execErr, stderr.String(), src)
+		// GNU tar exits with 1 when a file changed while it was read, such as a
+		// log that is still being written. The archive is still usable, so keep
+		// it and warn, like kubectl cp does.
+		if !isTarChangedFileWarning(execErr, stderr.String()) || stdout.Len() == 0 {
+			return o.handleExecError(execErr, stderr.String(), src)
+		}
+		if _, err := fmt.Fprintf(o.IOStreams.ErrOut, "Warning: pod %s/%s:%s\n", src.PodNamespace, src.PodName, sanitizeTerminalBlock(stderr.String())); err != nil {
+			return fmt.Errorf("failed to write warning: %w", err)
+		}
 	}
 
 	if stdout.Len() == 0 {
@@ -489,6 +501,17 @@ func (o *CopyOptions) copyFromPod(ctx context.Context, src, dest *fileSpec) erro
 		return fmt.Errorf("failed to write output: %v", err)
 	}
 	return nil
+}
+
+// isTarChangedFileWarning reports whether tar finished the archive and only
+// warned that a file changed while it was read. GNU tar uses exit code 1 for
+// this and 2 for fatal errors. It also uses 1 when a file shrank, but then some
+// tar builds write a broken archive, so that stays an error.
+func isTarChangedFileWarning(execErr error, stderr string) bool {
+	var exitErr utilexec.ExitError
+	return errors.As(execErr, &exitErr) && exitErr.ExitStatus() == 1 &&
+		strings.Contains(stderr, ": file changed as we read it\n") &&
+		!strings.Contains(stderr, ": File shrank by ")
 }
 
 func (o *CopyOptions) handleExecError(execErr error, stderrStr string, src *fileSpec) error {
